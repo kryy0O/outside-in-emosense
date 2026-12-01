@@ -34,7 +34,7 @@ LIVE_HTML = """
         </div>
       </div>
       <div id="controls">
-        <button class="ctl on" id="ar-btn">🎭 AR: on face</button>
+        <button class="ctl on" id="ar-btn">🎭 AR: beside face</button>
         <button class="ctl" id="explain-btn">🔬 Explain</button>
         <button class="ctl" id="save-btn">📌 Save moment</button>
         <button class="ctl" id="stop-btn">⏹ Stop</button>
@@ -173,7 +173,7 @@ const mmss = s => Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart
 function init(root, data) {
   const $ = id => root.querySelector("#" + id);
   const S = { $, root, running:false, pending:null, seq:Date.now(), firstFrame:true, last:null, trail:[],
-              arMode:"face", session:null, jStart:0, jPoints:[], explainPending:null, savePending:null,
+              arMode:"beside", session:null, jStart:0, jPoints:[], explainPending:null, savePending:null,
               EMO: data.emo || {}, send:null };
 
   $("bars").innerHTML = Object.keys(S.EMO).map(k =>
@@ -271,8 +271,9 @@ function moveDot(S, v, a, color) {
 }
 
 function cycleAR(S) {
-  S.arMode = S.arMode === "face" ? "above" : S.arMode === "above" ? "off" : "face";
-  S.$("ar-btn").textContent = "🎭 AR: " + ({face:"on face", above:"above head", off:"off"})[S.arMode];
+  const order = ["beside", "above", "face", "off"];
+  S.arMode = order[(order.indexOf(S.arMode) + 1) % order.length];
+  S.$("ar-btn").textContent = "🎭 AR: " + ({beside:"beside face", above:"above head", face:"on face", off:"off"})[S.arMode];
   S.$("ar-btn").classList.toggle("on", S.arMode !== "off");
   if (S.arMode === "off") S.$("ar").style.display = "none";
   else if (S.last && S.last.ok) placeAR(S, S.last.face, emoOf(S, S.last.dominant).e);
@@ -289,13 +290,22 @@ function placeAR(S, face, emoji) {
   const fw = face.w * dw, fh = face.h * dh;
   const fx = W - (ox + face.x * dw + fw), fy = oy + face.y * dh;     // mirrored like a selfie
   const cx = fx + fw / 2, cy = fy + fh / 2;
-  let size, top;
-  if (S.arMode === "face") { size = Math.max(fw, fh) * 1.25; top = cy - size / 2; }
-  else { size = fw * 0.62; top = Math.max(fy - size * 1.02, 4); }
+  let size, top, left;
+  if (S.arMode === "face") {                  // covers the face
+    size = Math.max(fw, fh) * 1.25; top = cy - size / 2; left = cx - size / 2;
+  } else if (S.arMode === "above") {          // floats above the head
+    size = fw * 0.62; top = Math.max(fy - size * 1.02, 4); left = cx - size / 2;
+  } else {                                    // beside: upper corner next to the face
+    size = Math.max(fw * 0.6, 40);
+    left = fx + fw - size * 0.1;
+    if (left + size > W - 4) left = fx - size * 0.9;      // no room on the right: use the left side
+    left = Math.min(Math.max(left, 4), W - size - 4);
+    top = Math.max(fy - size * 0.35, 4);
+  }
   el.textContent = emoji; el.style.display = "block";
   el.style.width = size + "px"; el.style.height = size + "px";
   el.style.fontSize = (size * 0.86) + "px"; el.style.lineHeight = size + "px";
-  el.style.left = (cx - size / 2) + "px"; el.style.top = top + "px";
+  el.style.left = left + "px"; el.style.top = top + "px";
 }
 
 function drawJourney(S) {
