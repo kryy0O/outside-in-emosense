@@ -324,31 +324,76 @@ def go_to(page_name: str) -> None:
 
 
 # ─────────────────────────────────────────────
-# Live AI engine — starts automatically (no second terminal needed)
+# AI engine (runs inside this app — works on a PC and online)
 # ─────────────────────────────────────────────
-from api import explain_face, model_lock, start_in_background  # noqa: E402
+from engine import (  # noqa: E402
+    analyze_frame, decode_image, encode_image, explain_face, is_no_face_error, model_lock,
+)
 from emotion_core import (  # noqa: E402
-    EMOTION_ORDER, IMAGE_EXTS, PAD, clear_history, clear_journeys, common_folder_depth,
-    compute_metrics, condition_from_path, label_from_path, load_history, load_journeys,
-    quadrant, to_dimensions, write_history,
+    EMOTION_ORDER, IMAGE_EXTS, PAD, add_journey_point, clear_history, clear_journeys,
+    common_folder_depth, compute_metrics, condition_from_path, label_from_path, load_history,
+    load_journeys, quadrant, to_dimensions, write_history,
 )
 
-
-@st.cache_resource
-def start_live_engine():
-    return start_in_background()
-
-
-start_live_engine()
-
 # ─────────────────────────────────────────────
-# History (re-read every run so "Save moment" from the live webcam shows up)
+# Storage
+#   On your PC: saved to JSON files next to app.py (kept between runs).
+#   Online (Streamlit Community Cloud): kept only in each visitor's browser
+#   session, so visitors never see each other's results.
 # ─────────────────────────────────────────────
-st.session_state.history = load_history()
+IS_ONLINE = (os.path.abspath(__file__).startswith("/mount/src")
+             or os.environ.get("EMOSENSE_SESSION_ONLY") == "1")
+
+if IS_ONLINE:
+    st.session_state.setdefault("history", [])
+else:
+    st.session_state.history = load_history()   # re-read so "Save moment" shows up everywhere
 
 
 def save_history():
-    write_history(st.session_state.history)
+    if not IS_ONLINE:
+        write_history(st.session_state.history)
+
+
+def reset_history():
+    if not IS_ONLINE:
+        clear_history()
+    st.session_state.history = []
+
+
+def journey_add(session_id: str, dominant: str, dims: dict):
+    if not IS_ONLINE:
+        add_journey_point(session_id, dominant, dims)
+        return
+    import time
+    sessions = st.session_state.setdefault("journeys", [])
+    session = next((x for x in reversed(sessions) if x["id"] == session_id), None)
+    now = time.time()
+    if session is None:
+        session = {"id": session_id, "start": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                   "start_ts": now, "points": []}
+        sessions.append(session)
+        del sessions[:-15]
+    if len(session["points"]) < 3600:
+        session["points"].append({"t": round(now - session["start_ts"], 1), "dominant": dominant,
+                                  "v": dims["valence"], "a": dims["arousal"], "d": dims["dominance"]})
+
+
+def journeys_all() -> list:
+    return list(st.session_state.get("journeys", [])) if IS_ONLINE else load_journeys()
+
+
+def journeys_clear():
+    if IS_ONLINE:
+        st.session_state.journeys = []
+    else:
+        clear_journeys()
+
+
+def privacy_note():
+    if IS_ONLINE:
+        st.caption("🔒 Online version: your results stay in this browser session only and disappear "
+                   "when you close the tab. Nothing is shared with other visitors.")
 
 
 # ─────────────────────────────────────────────
@@ -484,8 +529,8 @@ def _circumplex_base(height: int = 460) -> go.Figure:
     fig.update_layout(
         shapes=[dict(type="circle", x0=-1, y0=-1, x1=1, y1=1,
                      line=dict(color="rgba(255,255,255,0.2)", dash="dot"))],
-        xaxis=dict(axis, title="Valence  (unpleasant → pleasant)"),
-        yaxis=dict(axis, title="Arousal  (calm → excited)", scaleanchor="x"),
+        xaxis=dict(axis, title="Valence  (unpleasant → pleasant)", constrain="domain"),
+        yaxis=dict(axis, title="Arousal  (calm → excited)", scaleanchor="x", constrain="domain"),
         plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
         font=PLOT_FONT, margin=dict(t=20, b=10, l=10, r=10), height=height,
     )
@@ -791,6 +836,81 @@ def dimension_check_fig(results: list) -> go.Figure:
 
 
 # ─────────────────────────────────────────────
+# Live webcam: browser sends frames, Python answers (no second server)
+# ─────────────────────────────────────────────
+try:
+    import importlib.util
+    HAS_LIVE = importlib.util.find_spec("streamlit.components.v2") is not None
+    from live_component import live_panel
+except Exception:
+    HAS_LIVE = False
+
+
+def _live_payload(name: str):
+    value = st.session_state.get("live_cam")
+    if value is None:
+        return None
+    try:
+        return value[name]
+    except Exception:
+        return getattr(value, name, None)
+
+
+def _live_update(**changes):
+    data = dict(st.session_state.live_data)
+    data.update(changes)
+    st.session_state.live_data = data
+
+
+def on_live_frame():
+    p = _live_payload("frame")
+    if not p:
+        return
+    result = analyze_frame(decode_image(p.get("image", "")))
+    result["id"] = p.get("id")
+    if result.get("ok") and p.get("session"):
+        journey_add(str(p["session"]), result["dominant"], result["dims"])
+    _live_update(result=result, explain=None)          # explain image was already delivered
+
+
+def on_live_explain():
+    p = _live_payload("explain")
+    if not p:
+        return
+    try:
+        ex = explain_face(decode_image(p.get("image", "")))
+        out = {"ok": True, "target": ex["target"], "base_score": ex["base_score"], "zones": ex["zones"],
+               "max_drop": ex["max_drop"], "image": encode_image(ex["frame_overlay"])}
+    except ValueError as e:
+        out = {"ok": False, "reason": "no_face" if is_no_face_error(e) else "error", "error": str(e)}
+    except Exception as e:
+        out = {"ok": False, "reason": "error", "error": str(e)}
+    out["id"] = p.get("id")
+    _live_update(explain=out)
+
+
+def on_live_save():
+    p = _live_payload("save")
+    if not p or not p.get("dominant"):
+        return
+    st.session_state.history.append({
+        "time":     datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "source":   "Live",
+        "dominant": p["dominant"],
+        "scores":   {k: round(float(v), 2) for k, v in (p.get("scores") or {}).items()},
+    })
+    save_history()
+    _live_update(saved={"id": p.get("id"), "ok": True})
+
+
+@st.fragment
+def live_fragment():
+    """Only this part of the page reruns for each webcam frame."""
+    live_panel(key="live_cam", data=st.session_state.live_data,
+               on_frame=on_live_frame, on_explain=on_live_explain, on_save=on_live_save)
+
+
+# ─────────────────────────────────────────────
 # Sidebar
 # ─────────────────────────────────────────────
 PAGES = ["🏠 Home", "🔍 Analyze", "🧭 Mood Journey", "📋 History", "🧪 Evaluate", "📖 About"]
@@ -922,441 +1042,16 @@ elif page == "🔍 Analyze":
         </div>
         """, unsafe_allow_html=True)
 
-        live_html = """
-<!DOCTYPE html>
-<html>
-<head>
-<link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&family=Nunito:wght@400;600;700;800&display=swap" rel="stylesheet">
-<style>
-  * { margin:0; padding:0; box-sizing:border-box; }
-  body { background:transparent; font-family:'Nunito', system-ui, sans-serif; color:#f6f3ff; }
-  .fredoka { font-family:'Fredoka', sans-serif; }
-  #grid { display:grid; grid-template-columns:480px 400px; gap:28px; align-items:start; }
-  #video-wrap { position:relative; width:480px; height:360px; border-radius:26px; overflow:hidden; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.12); }
-  video { width:480px; height:360px; object-fit:cover; display:block; transform:scaleX(-1); }
-  #placeholder { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:16px; color:#b3acd6; font-size:14px; text-align:center; padding:20px; z-index:6; background:rgba(20,16,52,0.92); }
-  .pill { background:linear-gradient(135deg,#FF9F1C,#FF4D5E 50%,#A66BFF); color:#fff; border:none; border-radius:999px; padding:13px 30px; font-size:16px; font-weight:800; cursor:pointer; font-family:'Nunito',sans-serif; box-shadow:0 8px 24px rgba(255,77,94,0.3); }
-  .pill:hover { transform:translateY(-1px); }
-
-  #ar { position:absolute; display:none; text-align:center; pointer-events:none; z-index:2;
-        transition: left .35s ease, top .35s ease, width .35s ease, height .35s ease, font-size .35s ease; }
-
-  #overlay { position:absolute; top:14px; left:14px; background:rgba(14,11,38,0.72); border:1px solid rgba(255,255,255,0.14); border-radius:18px; padding:10px 16px; min-width:140px; display:none; z-index:3; }
-  #overlay .label { font-size:10px; font-weight:800; color:#b3acd6; text-transform:uppercase; letter-spacing:0.08em; margin-bottom:4px; }
-  #emo-emoji { font-size:34px; line-height:1; display:block; }
-  #emo-name { font-family:'Fredoka',sans-serif; font-size:22px; font-weight:600; letter-spacing:-0.02em; margin-top:4px; }
-  #emo-conf { font-size:12px; color:#b3acd6; margin-top:2px; }
-  #status { position:absolute; bottom:12px; right:14px; font-size:11px; color:#d1d1d6; background:rgba(0,0,0,0.55); padding:4px 10px; border-radius:999px; display:none; z-index:3; }
-  #dot-s { display:inline-block; width:7px; height:7px; border-radius:50%; background:#ff9f0a; margin-right:6px; vertical-align:middle; }
-  .live #dot-s { background:#30d158; animation:pulse 1.4s infinite; }
-  .offline #dot-s { background:#ff453a; }
-  @keyframes pulse { 0%,100%{opacity:1;} 50%{opacity:0.3;} }
-
-  #explain { position:absolute; inset:0; display:none; z-index:5; background:#000; }
-  #explain img { width:480px; height:360px; object-fit:cover; transform:scaleX(-1); display:block; }
-  #explain-wait { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; color:#d1d1d6; font-size:14px; text-align:center; padding:24px; }
-  #explain-cap { position:absolute; left:12px; right:12px; bottom:12px; background:rgba(14,11,38,0.82); border:1px solid rgba(255,255,255,0.12); border-radius:14px; padding:10px 12px; font-size:12px; color:#d1d1d6; display:none; }
-  #explain-cap b { color:#fff; }
-  #explain-close { position:absolute; top:12px; right:12px; background:rgba(0,0,0,0.7); color:#fff; border:1px solid rgba(255,255,255,0.25); border-radius:980px; padding:6px 14px; font-size:12px; cursor:pointer; }
-  .spinner { width:28px; height:28px; border:3px solid rgba(255,255,255,0.15); border-top-color:#FFD23F; border-radius:50%; animation:spin 0.9s linear infinite; }
-  @keyframes spin { to { transform:rotate(360deg); } }
-
-  #controls { display:none; gap:8px; margin-top:12px; flex-wrap:wrap; }
-  .ctl { background:rgba(255,255,255,0.07); color:#f6f3ff; border:1px solid rgba(255,255,255,0.14); border-radius:999px; padding:9px 15px; font-size:13px; font-weight:700; cursor:pointer; font-family:'Nunito',sans-serif; }
-  .ctl:hover { background:rgba(255,255,255,0.13); }
-  .ctl.on { border-color:#FFD23F; color:#FFD23F; }
-
-  #bars { margin-top:16px; }
-  .bar-row { display:flex; align-items:center; gap:10px; margin-bottom:9px; }
-  .bar-label { font-size:12.5px; font-weight:700; color:#b3acd6; width:64px; text-align:right; }
-  .bar-track { flex:1; height:8px; background:rgba(255,255,255,0.08); border-radius:999px; overflow:hidden; }
-  .bar-fill { height:100%; width:0%; border-radius:999px; transition:width 0.4s ease; }
-  .bar-val { font-size:11.5px; color:#b3acd6; width:42px; }
-  #hint { color:#b3acd6; font-size:13px; margin-top:8px; min-height:18px; }
-
-  .card { background:rgba(255,255,255,0.055); border:1px solid rgba(255,255,255,0.11); border-radius:26px; padding:16px; }
-  .card-title { font-size:11px; font-weight:800; color:#b3acd6; text-transform:uppercase; letter-spacing:0.08em; margin:2px 4px 4px; }
-  #zone { font-family:'Fredoka',sans-serif; font-size:24px; font-weight:600; letter-spacing:-0.02em; margin:4px 4px 8px; }
-  #dims { display:flex; gap:10px; margin:0 4px; }
-  .dim { flex:1; background:rgba(255,255,255,0.07); border-radius:14px; padding:8px 10px; }
-  .dim .k { font-size:11px; font-weight:700; color:#b3acd6; }
-  .dim .v { font-family:'Fredoka',sans-serif; font-size:19px; font-weight:600; margin-top:2px; font-variant-numeric:tabular-nums; }
-  #dot { transition: transform 0.5s ease, opacity 0.3s; }
-  #journey { margin-top:14px; }
-  #j-head { display:flex; justify-content:space-between; align-items:baseline; margin:0 4px 6px; }
-  #j-meta { font-size:11px; color:#b3acd6; font-variant-numeric:tabular-nums; }
-  .legend { font-size:11px; color:#b3acd6; margin:4px 4px 0; }
-  .legend span { display:inline-block; width:10px; height:3px; border-radius:2px; vertical-align:middle; margin:0 4px 0 10px; }
-  canvas { display:none; }
-</style>
-</head>
-<body>
-<div id="grid">
-  <div>
-    <div id="video-wrap">
-      <video id="video" autoplay playsinline muted></video>
-      <div id="ar">🙂</div>
-      <div id="placeholder">
-        <div style="font-size:40px;">📷</div>
-        <button class="pill" onclick="startCam()">Enable camera</button>
-        <div id="cam-msg" style="max-width:320px;"></div>
-      </div>
-      <div id="overlay">
-        <div class="label">Emotion</div>
-        <span id="emo-emoji">🙂</span>
-        <div id="emo-name">—</div>
-        <div id="emo-conf"></div>
-      </div>
-      <div id="status"><span id="dot-s"></span><span id="status-text">Starting…</span></div>
-      <div id="explain">
-        <img id="explain-img" alt="AI heatmap"/>
-        <div id="explain-wait"><div class="spinner"></div><div>Explaining…<br>covering 64 small parts of your face one by one<br>to see which ones the AI depends on (5–15 s)</div></div>
-        <div id="explain-cap"></div>
-        <button id="explain-close" onclick="closeExplain()">✕ Back to live</button>
-      </div>
-    </div>
-    <div id="controls">
-      <button class="ctl on" id="ar-btn" onclick="cycleAR()">🎭 AR: on face</button>
-      <button class="ctl" onclick="explainNow()">🔬 Explain</button>
-      <button class="ctl" id="save-btn" onclick="saveMoment()">📌 Save moment</button>
-      <button class="ctl" onclick="stopCam()">⏹ Stop</button>
-    </div>
-    <div id="bars"></div>
-    <div id="hint"></div>
-  </div>
-
-  <div>
-    <div class="card">
-      <div class="card-title">Emotion map · valence × arousal</div>
-      <svg id="map" viewBox="0 0 400 370" width="372" height="344">
-        <circle cx="200" cy="185" r="150" fill="none" stroke="rgba(255,255,255,0.16)" stroke-dasharray="3 5"/>
-        <line x1="44" y1="185" x2="356" y2="185" stroke="rgba(255,255,255,0.16)"/>
-        <line x1="200" y1="29" x2="200" y2="341" stroke="rgba(255,255,255,0.16)"/>
-        <text x="200" y="20" fill="#b3acd6" font-size="11" text-anchor="middle">Excited</text>
-        <text x="200" y="362" fill="#b3acd6" font-size="11" text-anchor="middle">Calm</text>
-        <text x="52" y="201" fill="#b3acd6" font-size="11">Unpleasant</text>
-        <text x="348" y="201" fill="#b3acd6" font-size="11" text-anchor="end">Pleasant</text>
-        <text x="318" y="62" fill="rgba(255,255,255,0.30)" font-size="11" text-anchor="middle">Joyful</text>
-        <text x="82" y="62" fill="rgba(255,255,255,0.30)" font-size="11" text-anchor="middle">Tense</text>
-        <text x="82" y="318" fill="rgba(255,255,255,0.30)" font-size="11" text-anchor="middle">Down</text>
-        <text x="318" y="318" fill="rgba(255,255,255,0.30)" font-size="11" text-anchor="middle">Relaxed</text>
-        <g id="anchors"></g>
-        <g id="trail"></g>
-        <g id="dot" style="transform:translate(200px,185px); opacity:0.25;">
-          <circle id="dot-halo" r="18" fill="#f5f5f7" opacity="0.22"/>
-          <circle id="dot-core" r="9" fill="#f5f5f7" stroke="#000" stroke-width="2"/>
-        </g>
-      </svg>
-      <div id="zone">Waiting for camera…</div>
-      <div id="dims">
-        <div class="dim"><div class="k">Valence</div><div class="v" id="d-v">—</div></div>
-        <div class="dim"><div class="k">Arousal</div><div class="v" id="d-a">—</div></div>
-        <div class="dim"><div class="k">Dominance</div><div class="v" id="d-d">—</div></div>
-      </div>
-    </div>
-
-    <div class="card" id="journey">
-      <div id="j-head">
-        <div class="card-title" style="margin:0;" id="j-title">🧭 Mood journey · recording</div>
-        <div id="j-meta">0:00 · 0 points</div>
-      </div>
-      <svg id="spark" viewBox="0 0 372 96" width="372" height="96">
-        <line x1="0" y1="48" x2="372" y2="48" stroke="rgba(255,255,255,0.16)"/>
-        <polyline id="j-v" fill="none" stroke="#FFD23F" stroke-width="2" points=""/>
-        <polyline id="j-a" fill="none" stroke="#3D8BFF" stroke-width="2" points=""/>
-      </svg>
-      <div class="legend"><span style="background:#FFD23F"></span>Valence<span style="background:#3D8BFF"></span>Arousal
-        · full report on the 🧭 Mood Journey page</div>
-    </div>
-  </div>
-</div>
-<canvas id="canvas"></canvas>
-
-<script>
-const API = "http://127.0.0.1:5050";
-const PAD = __PAD__;
-const EMO = __EMO__;      // emoji + colour per emotion, from app.py
-const LABEL = { happy:[9,4,"start"], surprise:[0,-10,"middle"], angry:[0,-10,"middle"],
-                fear:[-9,4,"end"], disgust:[-9,4,"end"], sad:[-9,4,"end"], neutral:[9,15,"start"] };
-const X = v => 200 + v * 150, Y = a => 185 - a * 150;
-const $ = id => document.getElementById(id);
-const sign = n => (n >= 0 ? "+" : "−") + Math.abs(n).toFixed(2);
-const mmss = s => Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart(2, "0");
-
-let running = false, firstFrame = true, last = null, trail = [], loopId = 0;
-let arMode = "face";                     // face | above | off
-let session = null, jStart = 0, jPoints = [];
-
-// Emotion bars
-$("bars").innerHTML = Object.keys(EMO).map(k =>
-  `<div class="bar-row"><div class="bar-label">${k[0].toUpperCase()+k.slice(1)}</div>
-   <div class="bar-track"><div class="bar-fill" id="b-${k}" style="background:${EMO[k].c}"></div></div>
-   <div class="bar-val" id="v-${k}">0%</div></div>`).join("");
-
-// Reference points on the map
-$("anchors").innerHTML = Object.entries(PAD).map(([k, p]) => {
-  const [dx, dy, anc] = LABEL[k] || [8, 4, "start"];
-  const x = X(p[0]), y = Y(p[1]);
-  return `<circle cx="${x}" cy="${y}" r="4" fill="${EMO[k].c}" opacity="0.55"/>
-          <text x="${x+dx}" y="${y+dy}" fill="#b3acd6" font-size="11" text-anchor="${anc}">${k}</text>`;
-}).join("");
-
-function setStatus(text, cls) {
-  $("status").style.display = "block";
-  $("status").className = cls || "";
-  $("status-text").textContent = text;
-}
-
-// ── Emotion map dot ──────────────────────────
-function moveDot(v, a, color) {
-  const x = X(v), y = Y(a);
-  trail.push([x, y, color]);
-  if (trail.length > 14) trail.shift();
-  $("trail").innerHTML = trail.slice(0, -1).map(([tx, ty, tc], i) =>
-    `<circle cx="${tx}" cy="${ty}" r="3.5" fill="${tc}" opacity="${(0.08 + 0.45 * i / trail.length).toFixed(2)}"/>`).join("");
-  $("dot").style.transform = `translate(${x}px, ${y}px)`;
-  $("dot").style.opacity = 1;
-  $("dot-core").setAttribute("fill", color);
-  $("dot-halo").setAttribute("fill", color);
-}
-
-// ── AR emoji filter ──────────────────────────
-function cycleAR() {
-  arMode = arMode === "face" ? "above" : arMode === "above" ? "off" : "face";
-  const label = {face: "on face", above: "above head", off: "off"}[arMode];
-  $("ar-btn").textContent = "🎭 AR: " + label;
-  $("ar-btn").classList.toggle("on", arMode !== "off");
-  if (arMode === "off") $("ar").style.display = "none";
-  else if (last && last.face) placeAR(last.face, EMO[last.dominant].e);
-}
-
-function placeAR(face, emoji) {
-  if (!running || arMode === "off" || !face || !face.w) { $("ar").style.display = "none"; return; }
-  const video = $("video"), vw = video.videoWidth, vh = video.videoHeight;
-  if (!vw) return;
-  // video is shown with object-fit: cover in a 480×360 box, mirrored like a selfie
-  const s = Math.max(480 / vw, 360 / vh), dw = vw * s, dh = vh * s;
-  const ox = (480 - dw) / 2, oy = (360 - dh) / 2;
-  const fw = face.w * dw, fh = face.h * dh;
-  const fx = 480 - (ox + face.x * dw + fw);        // mirror horizontally
-  const fy = oy + face.y * dh;
-  const cx = fx + fw / 2, cy = fy + fh / 2;
-
-  let size, top;
-  if (arMode === "face") { size = Math.max(fw, fh) * 1.25; top = cy - size / 2; }
-  else                   { size = fw * 0.62;               top = Math.max(fy - size * 1.02, 4); }
-
-  const el = $("ar");
-  el.textContent = emoji;
-  el.style.display = "block";
-  el.style.width = size + "px";
-  el.style.height = size + "px";
-  el.style.fontSize = (size * 0.86) + "px";
-  el.style.lineHeight = size + "px";
-  el.style.left = (cx - size / 2) + "px";
-  el.style.top = top + "px";
-}
-
-// ── Mood journey sparkline ───────────────────
-function newJourney() {
-  session = Date.now().toString();
-  jStart = performance.now();
-  jPoints = [];
-  drawJourney();
-}
-
-function drawJourney() {
-  const n = jPoints.length;
-  const elapsed = n ? jPoints[n - 1].t : 0;
-  $("j-meta").textContent = mmss(elapsed) + " · " + n + " point" + (n === 1 ? "" : "s");
-  const pts = jPoints.slice(-180);
-  if (pts.length < 2) { $("j-v").setAttribute("points", ""); $("j-a").setAttribute("points", ""); return; }
-  const t0 = pts[0].t, span = Math.max(pts[pts.length - 1].t - t0, 1);
-  const line = key => pts.map(p => `${((p.t - t0) / span * 368 + 2).toFixed(1)},${(48 - p[key] * 44).toFixed(1)}`).join(" ");
-  $("j-v").setAttribute("points", line("v"));
-  $("j-a").setAttribute("points", line("a"));
-}
-
-// ── Camera + analysis loop ───────────────────
-async function startCam() {
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({video:{width:640, height:480}});
-    $("video").srcObject = stream;
-    $("cam-msg").textContent = "";
-    $("j-title").textContent = "🧭 Mood journey · recording";
-    $("placeholder").style.display = "none";
-    $("overlay").style.display = "block";
-    $("controls").style.display = "flex";
-    setStatus("Warming up the AI model…");
-    $("zone").textContent = "Warming up…";
-    $("hint").textContent = "First result can take 10–20 seconds while the model loads.";
-    newJourney();
-    running = true;
-    loop(++loopId);
-  } catch (e) {
-    $("cam-msg").textContent = "Camera blocked or in use. Allow camera access in the address bar (or close other apps using it), then try again.";
-  }
-}
-
-function stopCam() {
-  running = false;
-  const stream = $("video").srcObject;
-  if (stream) stream.getTracks().forEach(t => t.stop());
-  $("video").srcObject = null;
-  ["overlay", "controls", "ar", "status", "explain"].forEach(id => $(id).style.display = "none");
-  $("placeholder").style.display = "flex";
-  $("cam-msg").textContent = "Camera stopped. Your mood journey was saved.";
-  $("j-title").textContent = "🧭 Mood journey · saved";
-  $("zone").textContent = "Camera off";
-  $("zone").style.color = "#b3acd6";
-  $("dot").style.opacity = 0.25;
-  firstFrame = true;
-}
-
-function grabFrame() {
-  const video = $("video");
-  const canvas = $("canvas");
-  canvas.width = 480;
-  canvas.height = Math.round(480 * video.videoHeight / video.videoWidth);
-  canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
-  return canvas.toDataURL("image/jpeg", 0.85);
-}
-
-async function loop(id) {
-  if (!running || id !== loopId) return;      // an older loop stops itself
-  const wait = await analyzeFrame();
-  setTimeout(() => loop(id), wait);
-}
-
-async function analyzeFrame() {
-  if (!$("video").videoWidth) return 300;
-  const image = grabFrame();
-  const t0 = performance.now();
-  let data;
-  try {
-    const res = await fetch(API + "/analyze", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({image, session})
-    });
-    data = await res.json();
-  } catch (e) {
-    setStatus("AI engine not reachable — restart: streamlit run app.py", "offline");
-    $("hint").textContent = "";
-    return 2000;
-  }
-  const ms = Math.round(performance.now() - t0);
-  if (!running) return 400;
-  if (firstFrame) { firstFrame = false; $("hint").textContent = ""; }
-
-  if (data.ok) {
-    last = data;
-    setStatus("Live · " + ms + " ms", "live");
-    $("hint").textContent = "";
-    const d = data.dominant, m = EMO[d] || {e:"🙂", c:"#f5f5f7"};
-    $("emo-emoji").textContent = m.e;
-    $("emo-name").textContent = d[0].toUpperCase() + d.slice(1);
-    $("emo-name").style.color = m.c;
-    $("emo-conf").textContent = (data.scores[d] || 0).toFixed(1) + "% confident";
-    for (const k of Object.keys(EMO)) {
-      const v = data.scores[k] || 0;
-      $("b-"+k).style.width = v + "%";
-      $("v-"+k).textContent = v.toFixed(1) + "%";
-    }
-    const dm = data.dims;
-    moveDot(dm.valence, dm.arousal, m.c);
-    $("zone").textContent = dm.zone;
-    $("zone").style.color = m.c;
-    $("d-v").textContent = sign(dm.valence);
-    $("d-a").textContent = sign(dm.arousal);
-    $("d-d").textContent = sign(dm.dominance);
-    placeAR(data.face, m.e);
-    jPoints.push({t: (performance.now() - jStart) / 1000, v: dm.valence, a: dm.arousal});
-    drawJourney();
-  } else if (data.reason === "no_face") {
-    setStatus("Live · looking for a face", "live");
-    $("emo-emoji").textContent = "🔍";
-    $("emo-name").textContent = "No face";
-    $("emo-name").style.color = "#b3acd6";
-    $("emo-conf").textContent = "";
-    $("dot").style.opacity = 0.25;
-    $("ar").style.display = "none";
-    $("zone").textContent = "No face";
-    $("zone").style.color = "#b3acd6";
-    $("hint").textContent = "Face the camera with good lighting on your face.";
-  } else {
-    setStatus("Engine error — see terminal", "offline");
-    $("hint").textContent = data.error || "";
-  }
-  return 400;
-}
-
-// ── Explain (AI heatmap) ─────────────────────
-async function explainNow() {
-  if (!$("video").videoWidth) return;
-  const image = grabFrame();
-  $("explain").style.display = "block";
-  $("explain-img").style.display = "none";
-  $("explain-cap").style.display = "none";
-  $("explain-wait").style.display = "flex";
-  try {
-    const res = await fetch(API + "/explain", {
-      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({image})
-    });
-    const data = await res.json();
-    $("explain-wait").style.display = "none";
-    if (!data.ok) {
-      $("explain-cap").innerHTML = data.reason === "no_face"
-        ? "No face found in that frame — look at the camera and try again."
-        : "Couldn't explain: " + (data.error || "unknown error");
-      $("explain-cap").style.display = "block";
-      return;
-    }
-    $("explain-img").src = data.image;
-    $("explain-img").style.display = "block";
-    const zones = Object.entries(data.zones).sort((a, b) => b[1] - a[1]);
-    const t = data.target, em = (EMO[t] || {e:""}).e;
-    const lead = data.max_drop < 1
-      ? `Covering any single part barely changed <b>${em} ${t[0].toUpperCase() + t.slice(1)}</b> — the AI is using the whole face.<br>`
-      : `To decide <b>${em} ${t[0].toUpperCase() + t.slice(1)}</b>, the AI relied most on the <b>${zones[0][0].toLowerCase()}</b>.<br>`;
-    $("explain-cap").innerHTML = lead +
-      zones.map(([z, p]) => `${z} <b>${p.toFixed(0)}%</b>`).join(" · ") +
-      `<br><span style="color:#b3acd6">Red = covering this part changes the answer most.</span>`;
-    $("explain-cap").style.display = "block";
-  } catch (e) {
-    $("explain-wait").style.display = "none";
-    $("explain-cap").textContent = "AI engine not reachable.";
-    $("explain-cap").style.display = "block";
-  }
-}
-
-function closeExplain() { $("explain").style.display = "none"; }
-
-// ── Save moment ──────────────────────────────
-async function saveMoment() {
-  const btn = $("save-btn");
-  if (!last) { btn.textContent = "Wait for a result first"; setTimeout(() => btn.textContent = "📌 Save moment", 1500); return; }
-  try {
-    const res = await fetch(API + "/save", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({dominant: last.dominant, scores: last.scores})
-    });
-    const ok = (await res.json()).ok;
-    btn.textContent = ok ? "✓ Saved to History" : "Couldn't save";
-  } catch (e) {
-    btn.textContent = "Couldn't save";
-  }
-  setTimeout(() => btn.textContent = "📌 Save moment", 1500);
-}
-</script>
-</body>
-</html>
-        """
-        live_html = live_html.replace("__PAD__", json.dumps({k: list(v) for k, v in PAD.items()}))
-        live_html = live_html.replace("__EMO__", json.dumps(
-            {k: {"e": m["emoji"], "c": m["color"]} for k, m in EMOTION_META.items()}, ensure_ascii=False))
-        st.components.v1.html(live_html, height=700)
+        if not HAS_LIVE:
+            st.error("❌ The live webcam needs a newer Streamlit. Double-click setup.bat again "
+                     "(or run: pip install -U streamlit), then restart the app.")
+        else:
+            if "live_data" not in st.session_state:
+                st.session_state.live_data = {
+                    "pad": {k: list(v) for k, v in PAD.items()},
+                    "emo": {k: {"e": m["emoji"], "c": m["color"]} for k, m in EMOTION_META.items()},
+                }
+            live_fragment()
 
     # ── Upload mode ──────────────────────────
     else:
@@ -1469,7 +1164,8 @@ elif page == "🧭 Mood Journey":
                 "Every live-webcam session becomes a path through emotion space, so you see how a mood "
                 "changes over time, not just one moment.")
 
-    sessions = [s for s in load_journeys() if len(s.get("points", [])) >= 2]
+    privacy_note()
+    sessions = [s for s in journeys_all() if len(s.get("points", [])) >= 2]
     if not sessions:
         callout("No journeys yet. Go to <b>🔍 Analyze → 🎥 Live Webcam</b> and enable the camera. "
                 "Your journey records automatically.", "🧭")
@@ -1492,12 +1188,12 @@ elif page == "🧭 Mood Journey":
         avg_v = sum(p["v"] for p in pts) / len(pts)
         avg_a = sum(p["a"] for p in pts) / len(pts)
 
-        c1, c2, c3, c4, c5 = st.columns(5)
-        c1.metric("Duration", _mmss(pts[-1]["t"]))
-        c2.metric("Avg valence", f"{avg_v:+.2f}")
-        c3.metric("Avg arousal", f"{avg_a:+.2f}")
-        c4.metric("Mood changes", swings, help="How many times you moved into a different zone")
-        c5.metric("Top emotion", f"{EMOTION_META[top_emo]['emoji']} {top_emo.capitalize()}")
+        row = st.container(horizontal=True, wrap=True, gap="small")
+        row.metric("Duration", _mmss(pts[-1]["t"]), width=200)
+        row.metric("Avg valence", f"{avg_v:+.2f}", width=200)
+        row.metric("Avg arousal", f"{avg_a:+.2f}", width=200)
+        row.metric("Mood changes", swings, help="How many times you moved into a different zone", width=200)
+        row.metric("Top emotion", f"{EMOTION_META[top_emo]['emoji']} {top_emo.capitalize()}", width=200)
 
         pct = 100 * zone_counts[top_zone] / len(pts)
         st.markdown(
@@ -1535,7 +1231,7 @@ elif page == "🧭 Mood Journey":
                                use_container_width=True)
         with col_clr:
             if st.button("🗑️ Delete all journeys", use_container_width=True):
-                clear_journeys()
+                journeys_clear()
                 st.rerun()
 
 
@@ -1544,6 +1240,7 @@ elif page == "🧭 Mood Journey":
 # ─────────────────────────────────────────────
 elif page == "📋 History":
     page_header("📋", "History", "Every saved result, with its emotion scores and position on the emotion map.")
+    privacy_note()
 
     history = st.session_state.history
 
@@ -1606,8 +1303,7 @@ elif page == "📋 History":
             )
         with col_clear:
             if st.button("🗑️ Clear history", use_container_width=True):
-                clear_history()
-                st.session_state.history = []
+                reset_history()
                 st.rerun()
 
 
@@ -1707,15 +1403,16 @@ elif page == "🧪 Evaluate":
                 summary += f" No face found in {m['n_no_face']} photo{'s' if m['n_no_face'] != 1 else ''}."
             callout(summary, "📊")
 
-            c1, c2, c3, c4 = st.columns(4)
+            row = st.container(horizontal=True, wrap=True, gap="small")
+            c1 = c2 = c3 = c4 = row
             c1.metric("Accuracy", f"{100 * m['accuracy']:.1f}%",
-                      help="Correct ÷ photos where a face was found")
+                      help="Correct ÷ photos where a face was found", width=240)
             c2.metric("Macro F1", f"{100 * m['macro_f1']:.1f}%" if m["macro_f1"] is not None else "—",
-                      help="Average F1 over emotions: fair even when classes have different photo counts")
+                      help="Average F1 over emotions: fair even when classes have different photo counts", width=240)
             c3.metric("Face found", f"{100 * m['n_evaluated'] / m['n_total']:.0f}%",
-                      help=f"{m['n_evaluated']} of {m['n_total']} photos")
+                      help=f"{m['n_evaluated']} of {m['n_total']} photos", width=240)
             c4.metric("Strict accuracy", f"{100 * m['strict_accuracy']:.1f}%",
-                      help="Counts 'no face found' as wrong")
+                      help="Counts 'no face found' as wrong", width=240)
 
             st.subheader("Confusion matrix")
             st.caption("Each row is the true emotion; each column is what the AI said. "
@@ -1850,4 +1547,4 @@ elif page == "📖 About":
     """, unsafe_allow_html=True)
 
     st.caption("Outside In · EmoSense AI · Introduction to AI · Yuan Ze University · "
-               "Python · Streamlit · DeepFace · TensorFlow · OpenCV · Flask · Plotly")
+               "Python · Streamlit · DeepFace · TensorFlow · OpenCV · Plotly")

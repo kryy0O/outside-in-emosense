@@ -8,7 +8,7 @@ EmoSense AI — shared emotion logic
    Positions are approximate PAD values for each emotion, based on
    Russell & Mehrabian (1977). Range: -1 (low) to +1 (high).
 
-2) History storage (shared by app.py and the live engine in api.py)
+2) History and mood-journey storage (used by app.py when running on a PC)
 """
 import json
 import os

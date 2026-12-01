@@ -30,12 +30,27 @@ streamlit run app.py
 
 ---
 
+## Use it online (iPad, phone, any computer)
+
+The app can run for free on **Streamlit Community Cloud**, which gives it an `https://` link,
+so the live webcam works on an iPad or phone too.
+
+1. Go to **share.streamlit.io** and sign in with GitHub.
+2. Click **Create app** → **Deploy a public app from GitHub**.
+3. Repository: `kryy0O/outside-in-emosense` · Branch: `main` · Main file: `app.py`.
+4. Open **Advanced settings** and choose **Python 3.12**. Click **Deploy**.
+
+The first start takes several minutes (installing TensorFlow). Online, every visitor's results
+stay in their own browser session and are never shared.
+
+---
+
 ## Features
 
 | Page | What it does |
 |---|---|
 | 🏠 **Home** | Overview, latest result, emotion map of all saved results (2D valence–arousal or 3D PAD) |
-| 🔍 **Analyze → Live webcam** | Real-time emotion about once per second, 7 confidence bars, moving dot on the emotion map, **AR emoji** that follows your face, **🔬 Explain** heatmap, **📌 Save moment**, **⏹ Stop** |
+| 🔍 **Analyze → Live webcam** | Real-time emotion (works on PC, iPad and phone), 7 confidence bars, moving dot on the emotion map, **AR emoji** that follows your face, **🔬 Explain** heatmap, **📌 Save moment**, **⏹ Stop** |
 | 🔍 **Analyze → Upload** | Analyze a photo (auto-rotates phone photos), emotion map, and an **AI heatmap** explaining the decision |
 | 🧭 **Mood Journey** | Every live session as a path through emotion space: mood over time, path on the map, time in each zone, CSV export |
 | 📋 **History** | All saved results with scores, valence/arousal/dominance and zone, trend chart, CSV export |
@@ -56,13 +71,18 @@ Camera / photo ─► OpenCV face detection ─► DeepFace CNN (48×48 grayscal
 
 | File | Role |
 |---|---|
-| `app.py` | The website (Streamlit): all pages, charts and the live webcam panel |
-| `api.py` | Live AI engine (Flask, port 5050). Started automatically by `app.py` |
+| `app.py` | The website (Streamlit): all pages and charts |
+| `engine.py` | AI engine: DeepFace emotion analysis and the occlusion heatmap |
+| `live_component.py` | Live webcam panel (browser camera ↔ Python, Streamlit components v2) |
 | `emotion_core.py` | Emotion-map math, evaluation metrics, saving history and journeys |
 | `requirements.txt` | Python packages |
+| `packages.txt` | System libraries for Streamlit Community Cloud |
 
-Data files created while you use the app: `emosense_history.json`, `emosense_journeys.json`
-(numbers only, no photos).
+The live webcam sends one frame at a time from the browser to Python and gets the result back,
+so no second server or port is needed. Only the live panel refreshes for each frame.
+
+Data files created on your PC: `emosense_history.json`, `emosense_journeys.json`
+(numbers only, no photos). Online, nothing is written to disk.
 
 ### Dimensional emotion model
 
@@ -123,9 +143,10 @@ when right vs wrong.
 |---|---|
 | Terminal asks for **Email** | Press Enter (first run only) |
 | *localhost refused to connect* | The app isn't running. Double-click `run.bat` and keep the window open |
-| **ImportError** in the browser | Files are mixed versions. Replace `app.py`, `api.py` and `emotion_core.py` together |
+| **ImportError** in the browser | Files are mixed versions. Download the whole project again (Code → Download ZIP) and replace all files |
 | Camera blocked | Allow camera in Chrome's address bar, close other apps using the camera |
-| *AI engine not reachable* | Restart: close the black window and run `run.bat` again |
+| "Live webcam needs a newer Streamlit" | Double-click `setup.bat` again (updates packages), then `run.bat` |
+| Camera doesn't open on iPad/phone | Use the online `https://` link; browsers only allow cameras on secure pages |
 
 ---
 
@@ -141,4 +162,4 @@ when right vs wrong.
 - Zeiler, M. D., & Fergus, R. (2014). Visualizing and understanding convolutional networks. *ECCV 2014*.
 - Viola, P., & Jones, M. (2001). Rapid object detection using a boosted cascade of simple features. *CVPR 2001*.
 
-**Stack:** Python · Streamlit · DeepFace · TensorFlow · OpenCV · Flask · Plotly · Pandas
+**Stack:** Python · Streamlit · DeepFace · TensorFlow · OpenCV · Plotly · Pandas
