@@ -4,6 +4,8 @@ Stack: Python · Streamlit · DeepFace · OpenCV · Plotly · Pandas
 Run:  streamlit run app.py
 """
 
+import ctypes
+import gc
 import io
 import json
 import os
@@ -15,7 +17,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 from deepface import DeepFace
-from PIL import Image
+from PIL import Image, ImageOps
 
 # ─────────────────────────────────────────────
 # Config
@@ -399,25 +401,40 @@ def privacy_note():
 # ─────────────────────────────────────────────
 # AI Engine
 # ─────────────────────────────────────────────
-def fix_rotation(image_bytes: bytes) -> np.ndarray:
-    """Auto-rotate image using EXIF orientation, then return BGR numpy array."""
-    pil_img = Image.open(io.BytesIO(image_bytes))
-    exif = pil_img._getexif() if hasattr(pil_img, "_getexif") else None
-    if exif:
-        orientation = exif.get(274)
-        rotations = {3: 180, 6: 270, 8: 90}
-        if orientation in rotations:
-            pil_img = pil_img.rotate(rotations[orientation], expand=True)
-    return cv2.cvtColor(np.array(pil_img.convert("RGB")), cv2.COLOR_RGB2BGR)
+MAX_PHOTO_SIDE = 800    # px; plenty for a face (the model only sees 48x48), and safe for the 1 GB server
 
 
-def analyze_image(image_bytes: bytes):
+def fix_rotation(image_bytes: bytes, max_side: int = MAX_PHOTO_SIDE) -> np.ndarray:
     """
-    Run DeepFace emotion analysis.
+    Open a photo, turn it the right way up (EXIF orientation) and shrink it so the
+    longest side is at most `max_side` pixels. Returns a BGR numpy array.
+
+    Phone photos are 12 MP or more. Analysing them at full size can use hundreds of MB,
+    and on the free online server that crashes the app for every visitor ("Oh no").
+    """
+    with Image.open(io.BytesIO(image_bytes)) as pil_img:
+        pil_img.draft("RGB", (max_side, max_side))   # JPEG: decode at reduced size directly
+        pil_img = ImageOps.exif_transpose(pil_img).convert("RGB")
+    pil_img.thumbnail((max_side, max_side))
+    return cv2.cvtColor(np.asarray(pil_img), cv2.COLOR_RGB2BGR)
+
+
+def free_memory():
+    """Give memory from big images back to the system right away (helps on the 1 GB online server)."""
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)   # Linux only; harmless no-op elsewhere
+    except Exception:
+        pass
+
+
+def analyze_image(image):
+    """
+    Run DeepFace emotion analysis on photo bytes or an already-loaded BGR image.
     Returns (dominant: str, scores: dict[str, float]).
     Raises ValueError if no face is detected.
     """
-    img = fix_rotation(image_bytes)
+    img = fix_rotation(image) if isinstance(image, (bytes, bytearray)) else image
     try:
         with model_lock:
             result = DeepFace.analyze(
@@ -1062,17 +1079,28 @@ elif page == "🔍 Analyze":
         img_bytes = uploaded.getvalue() if uploaded else None
         file_key = f"{uploaded.name}-{len(img_bytes)}" if uploaded else None
 
-        # Forget the old result when a different photo is chosen
+        # New photo: forget the old result and load it once, already shrunk to a safe size
         if st.session_state.get("upload_key") != file_key:
             st.session_state.upload_key = file_key
             st.session_state.upload_result = None
             st.session_state.upload_explain = None
+            st.session_state.upload_img = None
+            if img_bytes:
+                try:
+                    st.session_state.upload_img = fix_rotation(img_bytes)
+                except Exception:
+                    st.session_state.upload_img = None
+                free_memory()
+
+        photo = st.session_state.get("upload_img")
+        if img_bytes and photo is None:
+            st.error("❌ Couldn't open this photo. Try a JPG or PNG, or take a screenshot of it and upload that.")
+            img_bytes = None
 
         if img_bytes:
             col_img, col_tip = st.columns([1, 1.3])
             with col_img:
-                st.image(cv2.cvtColor(fix_rotation(img_bytes), cv2.COLOR_BGR2RGB),
-                         caption="Your photo", width=340)
+                st.image(cv2.cvtColor(photo, cv2.COLOR_BGR2RGB), caption="Your photo", width=340)
             with col_tip:
                 callout("<b>Tips for best results</b><br>Face the camera directly · good light on your face · "
                         "one face per photo · no heavy shadows", "📸")
@@ -1081,7 +1109,7 @@ elif page == "🔍 Analyze":
             if detect:
                 with st.spinner("Analyzing… (first run may take 1–2 min to download model)"):
                     try:
-                        dominant, scores = analyze_image(img_bytes)
+                        dominant, scores = analyze_image(photo)
                         entry = {
                             "time":     datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                             "source":   "Upload",
@@ -1096,6 +1124,7 @@ elif page == "🔍 Analyze":
                         st.error("❌ No face detected. Make sure the photo shows a clear, front-facing face.")
                     except Exception as e:
                         st.error(f"❌ Unexpected error: {e}")
+                    free_memory()
 
         result = st.session_state.get("upload_result")
         if img_bytes and result:
@@ -1119,11 +1148,12 @@ elif page == "🔍 Analyze":
             if st.button("🔬 Explain with AI heatmap", use_container_width=True):
                 with st.spinner("Covering 64 small parts of the face one by one… (5–15 s)"):
                     try:
-                        st.session_state.upload_explain = explain_face(fix_rotation(img_bytes))
+                        st.session_state.upload_explain = explain_face(photo)
                     except ValueError:
                         st.error("❌ No face detected for the heatmap.")
                     except Exception as e:
                         st.error(f"❌ Couldn't explain: {e}")
+                    free_memory()
 
             ex = st.session_state.get("upload_explain")
             if ex:
@@ -1327,6 +1357,8 @@ elif page == "🧪 Evaluate":
 
     files = st.file_uploader("Upload a .zip of labeled photos, or many labeled photos",
                              type=["zip", "jpg", "jpeg", "png", "webp"], accept_multiple_files=True)
+    if IS_ONLINE:
+        st.caption("Online limit: 100 MB per file. For a big photo set, run the app on your PC (run.bat) instead.")
 
     if files:
         items = collect_test_images(files)
@@ -1371,6 +1403,7 @@ elif page == "🧪 Evaluate":
                         mistakes.append({**r, "thumb": small_thumb(data)})
                     bar.progress((i + 1) / len(labeled), text=f"Analyzed {i + 1} of {len(labeled)} photos")
                 bar.empty()
+                free_memory()
                 st.session_state.eval = {"key": key, "results": results, "mistakes": mistakes,
                                          "errors": errors, "time": datetime.now().strftime("%Y-%m-%d %H:%M")}
 

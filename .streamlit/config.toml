@@ -1,0 +1,4 @@
+[server]
+# Largest file one upload may be, in MB. Default is 200; a smaller limit protects
+# the free online server (about 1 GB of memory, shared by every visitor).
+maxUploadSize = 100
