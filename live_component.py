@@ -5,6 +5,8 @@ The browser grabs a webcam frame, sends it to Python with setTriggerValue,
 Python analyzes it (engine.py) and sends the result back as `data`.
 Works the same on a PC (localhost) and online (https), including iPad and phone.
 """
+import hashlib
+
 import streamlit as st
 
 LIVE_HTML = """
@@ -426,12 +428,16 @@ export default function (component) {
 """
 
 
+# Changes whenever the panel's code changes, so an updated app never reuses an old copy
+_VERSION = hashlib.md5((LIVE_HTML + LIVE_CSS + LIVE_JS).encode("utf-8")).hexdigest()[:10]
+
+
 @st.cache_resource
-def _register():
+def _register(version: str):
     return st.components.v2.component("emosense_live", html=LIVE_HTML, css=LIVE_CSS, js=LIVE_JS)
 
 
 def live_panel(*, key: str, data: dict, on_frame, on_explain, on_save):
     """Mount the live webcam panel."""
-    return _register()(key=key, data=data, on_frame_change=on_frame,
-                       on_explain_change=on_explain, on_save_change=on_save)
+    return _register(_VERSION)(key=key, data=data, on_frame_change=on_frame,
+                               on_explain_change=on_explain, on_save_change=on_save)
