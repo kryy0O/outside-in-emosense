@@ -1,0 +1,9 @@
+streamlit
+pandas
+plotly
+opencv-python-headless
+deepface
+tf-keras
+flask
+flask-cors
+pillow

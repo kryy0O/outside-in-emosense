@@ -1,0 +1,24 @@
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Personal data created by the app (results, not code)
+emosense_history.json
+emosense_journeys.json
+emosense_evaluation_*.csv
+
+# Test photos (faces are personal; keep only the empty folders)
+test_photos/**/*.jpg
+test_photos/**/*.jpeg
+test_photos/**/*.png
+test_photos/**/*.webp
+*.zip
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+.streamlit/secrets.toml

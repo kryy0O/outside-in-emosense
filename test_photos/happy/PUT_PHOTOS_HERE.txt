@@ -1,0 +1,2 @@
+Put clear, front-facing happy photos in this folder (jpg or png).
+Then zip the whole test_photos folder and upload it on the Evaluate page.
