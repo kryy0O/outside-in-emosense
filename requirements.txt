@@ -1,7 +1,6 @@
 streamlit>=1.67
 pandas
 plotly
-opencv-python-headless
-deepface
-tf-keras
+deepface==0.0.106
+onnxruntime
 pillow
